@@ -114,6 +114,14 @@ class CallRequest(BaseModel):
     approval_id: str | None = None
     priority: int = Field(default=0, ge=0, le=100)
     estimated_cost: float = Field(default=1.0, ge=0)
+    trace_id: str | None = None
+    span_id: str | None = None
+    parent_span_id: str | None = None
+    agent_role: str | None = None
+    trace_budget_ms: float | None = None
+    grounding_check: bool = False
+    grounding_premise: Any = None
+    grounding_threshold: float = 0.65
 
 
 class CallResponse(BaseModel):
@@ -127,6 +135,15 @@ class CallResponse(BaseModel):
     retry_after_ms: int | None = None
     approval_id: str | None = None
     depth: int | None = None
+    trace_id: str | None = None
+    span_id: str | None = None
+    parent_span_id: str | None = None
+    agent_role: str | None = None
+    remaining_budget_ms: float | None = None
+    grounding_score: float | None = None
+    grounding_valid: bool | None = None
+    hedged: bool | None = None
+    downgraded: bool | None = None
 
 
 class LockAcquireRequest(BaseModel):
@@ -174,6 +191,10 @@ class TraceNode(BaseModel):
     depth: int = 0
     duration_ms: float = 0.0
     reason: str | None = None
+    trace_id: str | None = None
+    span_id: str | None = None
+    parent_span_id: str | None = None
+    agent_role: str | None = None
     created_at: float = Field(default_factory=time.time)
     children: list[TraceNode] = Field(default_factory=list)
 
@@ -194,3 +215,42 @@ class ErrorResponse(BaseModel):
     status: str
     reason: str
     retry_after_ms: int | None = None
+
+
+class ContextSliceRequest(BaseModel):
+    """Request to compress conversational context between agent hops."""
+
+    messages: list[dict[str, Any]]
+    keep_last_turns: int = 4
+    deduplicate_system: bool = True
+
+
+class ContextSliceResponse(BaseModel):
+    """Response containing sliced and compressed messages."""
+
+    status: str = "ok"
+    messages: list[dict[str, Any]]
+    original_tokens: int
+    compressed_tokens: int
+    reduction_pct: float
+
+
+class GroundingVerifyRequest(BaseModel):
+    """Request to verify factual grounding of a hypothesis against a premise."""
+
+    premise: Any
+    hypothesis: Any
+    threshold: float = 0.65
+
+
+class GroundingVerifyResponse(BaseModel):
+    """Response from factual grounding verification."""
+
+    status: str = "ok"
+    is_grounded: bool
+    entailment_score: float
+    threshold: float
+    latency_ms: float
+    contradictions: list[str] = Field(default_factory=list)
+    ungrounded_claims: list[str] = Field(default_factory=list)
+    hallucinated_entities: list[str] = Field(default_factory=list)
