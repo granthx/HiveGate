@@ -17,6 +17,8 @@ from abc import ABC, abstractmethod
 from dataclasses import dataclass
 from typing import Any
 
+from .models import GoalBudget
+
 logger = logging.getLogger("agent_gateway.store")
 
 
@@ -68,6 +70,30 @@ class BaseStore(ABC):
     @abstractmethod
     async def put_state(self, goal_id: str, key: str, value: Any, expected_version: int) -> VersionedValue:
         """Atomically set a value if expected_version matches current version, else raise StateConflict."""
+
+    @abstractmethod
+    async def set_goal_budget(self, goal_id: str, budget: GoalBudget) -> None:
+        """Store configured budget for a goal across replicas."""
+
+    @abstractmethod
+    async def get_goal_budget(self, goal_id: str) -> GoalBudget | None:
+        """Retrieve configured budget for a goal across replicas."""
+
+    @abstractmethod
+    async def record_goal_usage(
+        self,
+        goal_id: str,
+        call_id: str,
+        depth: int,
+        cost: float,
+        tokens: int = 0,
+        fingerprint: str | None = None,
+    ) -> dict[str, Any]:
+        """Atomically record call, depth, cost, tokens, and fingerprint for a goal."""
+
+    @abstractmethod
+    async def get_goal_usage(self, goal_id: str) -> dict[str, Any] | None:
+        """Retrieve current usage statistics for a goal across replicas."""
 
     @abstractmethod
     async def reset(self) -> None:
@@ -133,11 +159,61 @@ class InMemoryStore(BaseStore):
             self._data["state"][(goal_id, key)] = new_val
             return new_val
 
+    async def set_goal_budget(self, goal_id: str, budget: GoalBudget) -> None:
+        async with self._lock:
+            self._data.setdefault("budgets", {})[goal_id] = budget
+            self._data.setdefault("usages", {}).setdefault(goal_id, {
+                "calls": 0,
+                "cost": 0.0,
+                "tokens": 0,
+                "call_depths": {},
+                "fingerprints": {},
+                "created_at": time.monotonic(),
+            })
+
+    async def get_goal_budget(self, goal_id: str) -> GoalBudget | None:
+        async with self._lock:
+            return self._data.setdefault("budgets", {}).get(goal_id)
+
+    async def record_goal_usage(
+        self,
+        goal_id: str,
+        call_id: str,
+        depth: int,
+        cost: float,
+        tokens: int = 0,
+        fingerprint: str | None = None,
+    ) -> dict[str, Any]:
+        async with self._lock:
+            usages = self._data.setdefault("usages", {})
+            usage = usages.setdefault(goal_id, {
+                "calls": 0,
+                "cost": 0.0,
+                "tokens": 0,
+                "call_depths": {},
+                "fingerprints": {},
+                "created_at": time.monotonic(),
+            })
+            usage["calls"] += 1
+            usage["cost"] += cost
+            usage["tokens"] += tokens
+            usage["call_depths"][call_id] = depth
+            if fingerprint is not None:
+                usage["fingerprints"][fingerprint] = usage["fingerprints"].get(fingerprint, 0) + 1
+            return dict(usage)
+
+    async def get_goal_usage(self, goal_id: str) -> dict[str, Any] | None:
+        async with self._lock:
+            usage = self._data.setdefault("usages", {}).get(goal_id)
+            return dict(usage) if usage else None
+
     async def reset(self) -> None:
         async with self._lock:
             self._data["leases"].clear()
             self._data["tokens"].clear()
             self._data["state"].clear()
+            self._data.setdefault("budgets", {}).clear()
+            self._data.setdefault("usages", {}).clear()
 
     async def close(self) -> None:
         pass
@@ -274,6 +350,52 @@ class RedisStore(BaseStore):
         if code == -1:
             raise StateConflict(ver)
         return VersionedValue(value=value, version=ver)
+
+    async def set_goal_budget(self, goal_id: str, budget: GoalBudget) -> None:
+        key = f"gw:budget:{goal_id}"
+        await self.redis.set(key, budget.model_dump_json())
+
+    async def get_goal_budget(self, goal_id: str) -> GoalBudget | None:
+        key = f"gw:budget:{goal_id}"
+        raw = await self.redis.get(key)
+        if not raw:
+            return None
+        return GoalBudget.model_validate_json(raw)
+
+    async def record_goal_usage(
+        self,
+        goal_id: str,
+        call_id: str,
+        depth: int,
+        cost: float,
+        tokens: int = 0,
+        fingerprint: str | None = None,
+    ) -> dict[str, Any]:
+        key = f"gw:usage:{goal_id}"
+        pipe = self.redis.pipeline()
+        pipe.hincrby(key, "calls", 1)
+        pipe.hincrbyfloat(key, "cost", cost)
+        pipe.hincrby(key, "tokens", tokens)
+        pipe.hset(f"gw:depths:{goal_id}", call_id, str(depth))
+        if fingerprint:
+            pipe.hincrby(f"gw:fps:{goal_id}", fingerprint, 1)
+        res = await pipe.execute()
+        return {
+            "calls": int(res[0]),
+            "cost": float(res[1]),
+            "tokens": int(res[2]),
+        }
+
+    async def get_goal_usage(self, goal_id: str) -> dict[str, Any] | None:
+        key = f"gw:usage:{goal_id}"
+        raw = await self.redis.hgetall(key)
+        if not raw:
+            return None
+        return {
+            "calls": int(raw.get("calls", 0)),
+            "cost": float(raw.get("cost", 0.0)),
+            "tokens": int(raw.get("tokens", 0)),
+        }
 
     async def reset(self) -> None:
         # Scan and delete gateway keys
