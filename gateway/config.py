@@ -41,6 +41,12 @@ class GatewayConfig:
     json_logging: bool = False
     metrics_enabled: bool = True
 
+    # Adaptive SLA downgrade target (non-deprecated fast model)
+    fast_downgrade_model: str = "qwen/qwen3.8-27b"
+
+    # Zero-SDK proxy guardrail enforcement
+    proxy_enforce_policy: bool = True
+
     @classmethod
     def from_env(cls) -> GatewayConfig:
         return cls(
@@ -54,4 +60,6 @@ class GatewayConfig:
             redis_url=os.getenv("REDIS_URL"),
             json_logging=bool(os.getenv("AGENT_GATEWAY_JSON_LOGS", "0") in ("1", "true", "yes")),
             metrics_enabled=bool(os.getenv("AGENT_GATEWAY_METRICS_ENABLED", "1") in ("1", "true", "yes")),
+            fast_downgrade_model=os.getenv("HIVEGATE_FAST_MODEL", "qwen/qwen3.8-27b"),
+            proxy_enforce_policy=bool(os.getenv("AGENT_GATEWAY_PROXY_ENFORCE_POLICY", "1") in ("1", "true", "yes")),
         )
