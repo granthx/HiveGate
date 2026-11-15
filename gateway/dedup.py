@@ -34,24 +34,42 @@ class Singleflight:
     ) -> tuple[Any, bool]:
         """Run once and return ``(result, shared_or_cached)``."""
 
+        result, mode = await self.run_ex(key, operation, cache_read=cache_read)
+        return result, mode != "owner"
+
+    async def run_ex(
+        self,
+        key: str,
+        operation: Callable[[], Awaitable[Any]],
+        *,
+        cache_read: bool,
+    ) -> tuple[Any, str]:
+        """Like ``run`` but report how the result was produced.
+
+        The mode is ``"owner"`` (this caller ran the operation), ``"inflight"``
+        (joined an identical call already running) or ``"cache"`` (served from
+        the short read cache). Trace recording uses it to tell a dedup from a
+        cache hit.
+        """
+
         now = time.monotonic()
         async with self._lock:
             cached = self._cache.get(key)
             if cache_read and cached and cached[0] > now:
-                return cached[1], True
+                return cached[1], "cache"
             future = self._inflight.get(key)
             owner = future is None
             if owner:
                 future = asyncio.get_running_loop().create_future()
                 self._inflight[key] = future
         if not owner:
-            return await future, True
+            return await future, "inflight"
         try:
             result = await operation()
             if cache_read:
                 self._cache[key] = (time.monotonic() + self.cache_ttl_s, result)
             future.set_result(result)
-            return result, False
+            return result, "owner"
         except Exception as exc:
             future.set_exception(exc)
             future.exception()
