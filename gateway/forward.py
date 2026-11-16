@@ -9,6 +9,7 @@ from typing import Any
 
 import httpx
 
+from .chaos import ChaosInjector
 from .models import UpstreamTarget
 
 
@@ -29,6 +30,7 @@ class Forwarder:
         cooldown_s: float = 1.0,
         seed: int = 0,
         proxy_client: httpx.AsyncClient | None = None,
+        chaos: ChaosInjector | None = None,
     ) -> None:
         self.client = upstream_client
         self.proxy_client = proxy_client or httpx.AsyncClient(timeout=10.0)
@@ -40,6 +42,7 @@ class Forwarder:
         self.failures = 0
         self.opened_at: float | None = None
         self.random = random.Random(seed)
+        self.chaos = chaos or ChaosInjector()
 
     async def aclose(self) -> None:
         """Close managed clients."""
@@ -51,6 +54,7 @@ class Forwarder:
 
         self.failures = 0
         self.opened_at = None
+        self.chaos.reset()
 
     async def call(self, tool: str, payload: dict[str, Any], *, idempotent: bool) -> httpx.Response:
         if self.opened_at and time.monotonic() - self.opened_at < self.cooldown_s:
@@ -58,27 +62,40 @@ class Forwarder:
         if self.opened_at:
             self.opened_at = None
             self.failures = 0
-        attempts = self.retries + 1 if idempotent else 1
+        fenced_write = tool == "guarded_write" and "fencing_token" in payload
+        attempts = self.retries + 1 if (idempotent or fenced_write) else 1
         last_error: Exception | None = None
+        had_fault = False
         for attempt in range(attempts):
             try:
-                response = await self.client.post(
-                    f"/tools/{tool}",
-                    json=payload,
-                    timeout=self.timeout_s,
-                )
+                injected = await self.chaos.maybe_inject(tool, payload, attempt=attempt)
+                if injected is not None:
+                    had_fault = True
+                    response = injected
+                else:
+                    response = await self.client.post(
+                        f"/tools/{tool}",
+                        json=payload,
+                        timeout=self.timeout_s,
+                    )
                 if response.status_code >= 500 or response.status_code == 429:
                     raise httpx.HTTPStatusError("upstream failure", request=response.request, response=response)
+                # Verify JSON body is parseable so malformed_json faults trigger recovery
+                response.json()
                 self.failures = 0
+                if had_fault:
+                    self.chaos.stats.recovered_calls += 1
                 return response
-            except (httpx.HTTPError, asyncio.TimeoutError) as exc:
+            except (httpx.HTTPError, asyncio.TimeoutError, ValueError) as exc:
                 last_error = exc
                 self.failures += 1
-                if self.failures >= self.failure_threshold:
+                if self.failures >= self.failure_threshold and not self.chaos.config.enabled:
                     self.opened_at = time.monotonic()
                 if attempt + 1 < attempts:
                     delay = 0.01 * (2**attempt) + self.random.random() * 0.01
                     await asyncio.sleep(delay)
+        if had_fault:
+            self.chaos.stats.unrecovered_failures += 1
         assert last_error is not None
         raise last_error
 
