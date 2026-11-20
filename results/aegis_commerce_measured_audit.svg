@@ -1,0 +1,48 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="960" height="520" viewBox="0 0 960 520">
+  <rect width="960" height="520" fill="#F4EFE6"/>
+  <rect x="20" y="20" width="920" height="480" fill="#FAF7F0" stroke="#1B1A17" stroke-width="3"/>
+  <rect x="20" y="20" width="920" height="52" fill="#1B1A17"/>
+  <text x="40" y="53" font-family="monospace" font-size="22" font-weight="bold" fill="#FAF7F0">HIVEGATE · MEASURED SWARM AUDIT, POLICY REPLAY DIFF &amp; CHAOS SURVIVAL</text>
+  <rect x="745" y="31" width="175" height="30" fill="#00838A"/>
+  <text x="760" y="51" font-family="monospace" font-size="14" font-weight="bold" fill="#FAF7F0">✓ PROTECTED (96/100)</text>
+
+  <!-- Target info -->
+  <text x="40" y="98" font-family="monospace" font-size="13" fill="#1B1A17" font-weight="bold">TARGET: Aegis Commerce Storefront (/targets/aegis-store) · TRACE: run-aegis-commerce-7c4c2f (90 JSONL records)</text>
+
+  <!-- 3 Verdict Cards -->
+  <rect x="40" y="114" width="280" height="105" fill="#FAF7F0" stroke="#1B1A17" stroke-width="2"/>
+  <text x="54" y="138" font-family="monospace" font-size="12" fill="#5C584F">COMPLETED CALLS (EXPOSED → GATED)</text>
+  <text x="54" y="182" font-family="monospace" font-size="30" font-weight="bold" fill="#D92382">33.3%</text>
+  <text x="155" y="182" font-family="monospace" font-size="24" fill="#1B1A17">→</text>
+  <text x="190" y="182" font-family="monospace" font-size="30" font-weight="bold" fill="#00838A">100.0%</text>
+  <text x="54" y="206" font-family="monospace" font-size="11" fill="#5C584F">26/78 ok exposed vs 53/53 valid gated</text>
+
+  <rect x="340" y="114" width="280" height="105" fill="#FAF7F0" stroke="#1B1A17" stroke-width="2"/>
+  <text x="354" y="138" font-family="monospace" font-size="12" fill="#5C584F">OVERLOAD ERRORS 429 (EXPOSED → GATED)</text>
+  <text x="354" y="182" font-family="monospace" font-size="32" font-weight="bold" fill="#D92382">52</text>
+  <text x="415" y="182" font-family="monospace" font-size="24" fill="#1B1A17">→</text>
+  <text x="455" y="182" font-family="monospace" font-size="32" font-weight="bold" fill="#00838A">0</text>
+  <text x="354" y="206" font-family="monospace" font-size="11" fill="#5C584F">34 deduped · 44 backend calls avoided</text>
+
+  <rect x="640" y="114" width="280" height="105" fill="#FAF7F0" stroke="#1B1A17" stroke-width="2"/>
+  <text x="654" y="138" font-family="monospace" font-size="12" fill="#5C584F">LOST WRITES (EXPOSED → GATED)</text>
+  <text x="654" y="182" font-family="monospace" font-size="32" font-weight="bold" fill="#D92382">3</text>
+  <text x="695" y="182" font-family="monospace" font-size="24" fill="#1B1A17">→</text>
+  <text x="735" y="182" font-family="monospace" font-size="32" font-weight="bold" fill="#00838A">0</text>
+  <text x="654" y="206" font-family="monospace" font-size="11" fill="#5C584F">8/8 fenced writes committed (CAS v8)</text>
+
+  <!-- Policy Replay Diff Box -->
+  <rect x="40" y="236" width="880" height="106" fill="#FAF7F0" stroke="#1B1A17" stroke-width="2"/>
+  <rect x="40" y="236" width="880" height="28" fill="#FFE600" stroke="#1B1A17" stroke-width="1.5"/>
+  <text x="54" y="255" font-family="monospace" font-size="13" font-weight="bold" fill="#1B1A17">HEADLINE FEATURE · POLICY REPLAY &amp; DIFF: "This policy change blocks 9 more calls; lost writes 0 to 0."</text>
+  <text x="54" y="284" font-family="monospace" font-size="12" fill="#1B1A17">• Change: refund approval threshold gte: 100 → gte: 20, max_depth: 3 → 2 (replayed on run-aegis-commerce-7c4c2f.jsonl)</text>
+  <text x="54" y="306" font-family="monospace" font-size="12" fill="#1B1A17">• seq #87 [support-lead-01 → refund $25]: admitted → needs_approval (rule: high-value-refund-needs-approval)</text>
+  <text x="54" y="328" font-family="monospace" font-size="12" fill="#1B1A17">• seq #73..#84 [tracer-d3-* → read]: admitted → blocked_depth (8 depth-3 hops newly pruned at max_depth=2)</text>
+
+  <!-- Chaos Mode Survival Chart (0%, 10%, 30% Faults) -->
+  <rect x="40" y="358" width="880" height="124" fill="#FAF7F0" stroke="#1B1A17" stroke-width="2"/>
+  <text x="54" y="382" font-family="monospace" font-size="13" font-weight="bold" fill="#1B1A17">STEP 3 CHAOS MODE · GATEWAY SURVIVAL AT 0%, 10%, 30% FAULT INJECTION (Netflix Simian Army / Chaos Monkey)</text>
+  <text x="54" y="408" font-family="monospace" font-size="12" fill="#1B1A17">0% Faults:  Exposed 33.8%  |  Gated 100.0%  (0 lost writes, 0 429s)</text>
+  <text x="54" y="432" font-family="monospace" font-size="12" fill="#1B1A17">10% Faults: Exposed 54.0%  |  Gated 100.0%  (0 lost writes, 100% fault recovery via fenced retry)</text>
+  <text x="54" y="456" font-family="monospace" font-size="12" fill="#1B1A17">30% Faults: Exposed 71.4%  |  Gated  95.8%  (0 lost writes, 1.39x retry amplification)</text>
+</svg>
