@@ -78,21 +78,45 @@ class GatewayClient:
         approval_id: str | None = None,
         priority: int = 0,
         estimated_cost: float = 1.0,
+        trace_id: str | None = None,
+        span_id: str | None = None,
+        parent_span_id: str | None = None,
+        agent_role: str | None = None,
+        trace_budget_ms: float | None = None,
+        grounding_check: bool = False,
+        grounding_premise: Any = None,
+        grounding_threshold: float = 0.65,
     ) -> CallResponse:
         """Execute a tool invocation through the gateway pipeline."""
+        req_body: dict[str, Any] = {
+            "goal_id": goal_id,
+            "agent_id": agent_id,
+            "tool": tool,
+            "payload": payload,
+            "parent_call_id": parent_call_id or parent_span_id,
+            "idempotency_key": idempotency_key,
+            "approval_id": approval_id,
+            "priority": priority,
+            "estimated_cost": estimated_cost,
+        }
+        if trace_id:
+            req_body["trace_id"] = trace_id
+        if span_id:
+            req_body["span_id"] = span_id
+        if parent_span_id or parent_call_id:
+            req_body["parent_span_id"] = parent_span_id or parent_call_id
+        if agent_role:
+            req_body["agent_role"] = agent_role
+        if trace_budget_ms is not None:
+            req_body["trace_budget_ms"] = trace_budget_ms
+        if grounding_check:
+            req_body["grounding_check"] = True
+            req_body["grounding_premise"] = grounding_premise
+            req_body["grounding_threshold"] = grounding_threshold
+
         res = await self._client.post(
             "/v1/call",
-            json={
-                "goal_id": goal_id,
-                "agent_id": agent_id,
-                "tool": tool,
-                "payload": payload,
-                "parent_call_id": parent_call_id,
-                "idempotency_key": idempotency_key,
-                "approval_id": approval_id,
-                "priority": priority,
-                "estimated_cost": estimated_cost,
-            },
+            json=req_body,
         )
         res.raise_for_status()
         return CallResponse.model_validate(res.json())
@@ -158,6 +182,42 @@ class GatewayClient:
         res.raise_for_status()
         return GoalTracesResponse.model_validate(res.json())
 
+    async def slice_context(
+        self,
+        messages: list[dict[str, Any]],
+        keep_last_turns: int = 4,
+        deduplicate_system: bool = True,
+    ) -> dict[str, Any]:
+        """Compress multi-agent conversational context and strip redundant system prompts."""
+        res = await self._client.post(
+            "/v1/context/slice",
+            json={
+                "messages": messages,
+                "keep_last_turns": keep_last_turns,
+                "deduplicate_system": deduplicate_system,
+            },
+        )
+        res.raise_for_status()
+        return res.json()
+
+    async def verify_grounding(
+        self,
+        premise: Any,
+        hypothesis: Any,
+        threshold: float = 0.65,
+    ) -> dict[str, Any]:
+        """Verify factual grounding of hypothesis against premise in < 20ms."""
+        res = await self._client.post(
+            "/v1/grounding/verify",
+            json={
+                "premise": premise,
+                "hypothesis": hypothesis,
+                "threshold": threshold,
+            },
+        )
+        res.raise_for_status()
+        return res.json()
+
     def tool(
         self,
         name: str | None = None,
@@ -184,6 +244,10 @@ class GatewayClient:
                     idempotency_key = kwargs.pop("idempotency_key", None)
                     approval_id = kwargs.pop("approval_id", None)
                     estimated_cost = kwargs.pop("estimated_cost", default_cost)
+                    trace_id = kwargs.pop("trace_id", None)
+                    span_id = kwargs.pop("span_id", None)
+                    parent_span_id = kwargs.pop("parent_span_id", None)
+                    agent_role = kwargs.pop("agent_role", None)
 
                     if not goal_id or not agent_id:
                         # If called without gateway context, fall back to executing locally
@@ -203,6 +267,10 @@ class GatewayClient:
                         idempotency_key=idempotency_key,
                         approval_id=approval_id,
                         estimated_cost=estimated_cost,
+                        trace_id=trace_id,
+                        span_id=span_id,
+                        parent_span_id=parent_span_id,
+                        agent_role=agent_role,
                     )
                     if resp.status != "ok":
                         raise GatewayError(resp.status, resp.reason, resp)
@@ -245,3 +313,132 @@ def langgraph_tool(
         "description": description,
         "coroutine": _invoke,
     }
+
+
+def crewai_tool(
+    client: GatewayClient,
+    tool_name: str,
+    description: str,
+    *,
+    default_cost: float = 1.0,
+) -> Any:
+    """Helper creating a CrewAI-compatible tool wrapper."""
+
+    class CrewAIGatewayTool:
+        def __init__(self, c: GatewayClient, name: str, desc: str) -> None:
+            self._client = c
+            self.name = name
+            self.description = desc
+
+        async def _arun(self, goal_id: str, agent_id: str, **kwargs: Any) -> Any:
+            resp = await self._client.call(
+                goal_id=goal_id,
+                agent_id=agent_id,
+                tool=self.name,
+                payload=kwargs,
+                estimated_cost=default_cost,
+            )
+            if resp.status != "ok":
+                raise GatewayError(resp.status, resp.reason, resp)
+            return resp.result
+
+        def _run(self, *args: Any, **kwargs: Any) -> Any:
+            raise NotImplementedError("CrewAIGatewayTool requires async execution via _arun()")
+
+    return CrewAIGatewayTool(client, tool_name, description)
+
+
+def openai_tool(
+    client: GatewayClient,
+    tool_name: str,
+    description: str,
+    parameters: dict[str, Any],
+    *,
+    default_cost: float = 1.0,
+) -> dict[str, Any]:
+    """Helper creating an OpenAI Function Calling / Agents SDK tool specification."""
+
+    async def _execute(goal_id: str, agent_id: str, **arguments: Any) -> Any:
+        resp = await client.call(
+            goal_id=goal_id,
+            agent_id=agent_id,
+            tool=tool_name,
+            payload=arguments,
+            estimated_cost=default_cost,
+        )
+        if resp.status != "ok":
+            raise GatewayError(resp.status, resp.reason, resp)
+        return resp.result
+
+    return {
+        "type": "function",
+        "function": {
+            "name": tool_name,
+            "description": description,
+            "parameters": parameters,
+        },
+        "execute": _execute,
+    }
+
+
+def mcp_tool(
+    client: GatewayClient,
+    tool_name: str,
+    description: str,
+    input_schema: dict[str, Any],
+    *,
+    default_cost: float = 1.0,
+) -> dict[str, Any]:
+    """Helper creating a Model Context Protocol (MCP) tool specification."""
+
+    async def _invoke(arguments: dict[str, Any], goal_id: str, agent_id: str, **kwargs: Any) -> Any:
+        resp = await client.call(
+            goal_id=goal_id,
+            agent_id=agent_id,
+            tool=tool_name,
+            payload=arguments,
+            estimated_cost=default_cost,
+            **kwargs,
+        )
+        if resp.status != "ok":
+            raise GatewayError(resp.status, resp.reason, resp)
+        return {"content": [{"type": "text", "text": str(resp.result)}]}
+
+    return {
+        "name": tool_name,
+        "description": description,
+        "inputSchema": input_schema,
+        "invoke": _invoke,
+    }
+
+
+def google_adk_tool(
+    client: GatewayClient,
+    tool_name: str,
+    description: str,
+    *,
+    goal_id: str,
+    agent_id: str,
+    default_cost: float = 1.0,
+) -> Any:
+    """Helper creating a Google ADK (Agent Development Kit) compatible async tool callable.
+
+    Google ADK accepts plain async Python functions with `__name__` and `__doc__` as tools;
+    every invocation routes cleanly through HiveGate's policy, fencing, budget & Singleflight pipeline.
+    """
+
+    async def _adk_tool(**kwargs: Any) -> Any:
+        resp = await client.call(
+            goal_id=goal_id,
+            agent_id=agent_id,
+            tool=tool_name,
+            payload=kwargs,
+            estimated_cost=default_cost,
+        )
+        if resp.status != "ok":
+            raise GatewayError(resp.status, resp.reason, resp)
+        return resp.result
+
+    _adk_tool.__name__ = tool_name
+    _adk_tool.__doc__ = description
+    return _adk_tool
