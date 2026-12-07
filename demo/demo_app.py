@@ -196,7 +196,7 @@ def create_demo_app() -> FastAPI:
         )
 
     # Mounting keeps the real gateway API available under /gateway while the
-    # dashboard stays same-origin (no CORS or extra ports for the stage demo).
+    # dashboard stays same-origin (no CORS or extra ports for the live demo).
     app.mount("/direct-backend", harness.direct_backend)
     app.mount("/backend", harness.protected_backend)
     app.mount("/gateway", harness.gateway)

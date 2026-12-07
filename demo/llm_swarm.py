@@ -115,7 +115,7 @@ class LLMSwarmRunner:
         """Run an agent swarm for a given goal either via live LLM or scripted fallback."""
         started = time.perf_counter()
 
-        # Step 1: Initialize Goal in Gateway
+        # Initialize Goal in Gateway
         await self.sdk.create_goal(
             goal_id=goal_id,
             max_calls=150,
@@ -166,7 +166,7 @@ class LLMSwarmRunner:
                 for c in workload
             ]
 
-        # Step 2: Schema validation of untrusted LLM tool calls
+        # Schema validation of untrusted LLM tool calls
         validated_calls: list[ValidatedToolCall] = []
         schema_errors: list[str] = []
 
@@ -178,7 +178,7 @@ class LLMSwarmRunner:
                 err_msg = f"Call #{idx} schema error: {ve.errors()[0]['msg']}"
                 schema_errors.append(err_msg)
 
-        # Step 3: Execute all validated tool calls through Agent Gateway ONLY
+        # Execute all validated tool calls through Agent Gateway ONLY
         traces: list[dict[str, Any]] = []
         calls_made = 0
         successful = 0
