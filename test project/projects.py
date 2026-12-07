@@ -506,6 +506,11 @@ async def _run_protected_side(
     await gateway_http.post("/v1/reset")
 
     goal_id = f"{project['id']}-{uuid.uuid4().hex[:6]}"
+    run_trace_id = f"run-{project['id']}-{goal_id.split('-')[-1]}"
+    await gateway_http.post(
+        "/v1/recording/start",
+        json={"trace_id": run_trace_id, "meta": {"project_id": project["id"], "goal_id": goal_id}},
+    )
     hot_records: list[str] = project["hot_records"]
     high_amount = float(project["high_value_amount"])
     routine_amount = float(project["routine_amount"])
@@ -762,6 +767,26 @@ async def _run_protected_side(
 
     protected_snap = (await protected_client.get("/metrics")).json()
     gw_metrics = (await gateway_http.get("/v1/metrics")).json()
+    p50_lat = round(percentile(latencies, 0.50), 3)
+    p99_lat = round(percentile(latencies, 0.99), 3)
+    await gateway_http.post(
+        "/v1/recording/stop",
+        json={
+            "outcome": {
+                "lost_writes": lost_updates,
+                "final_hot_value": final_hot_value,
+                "write_attempts_succeeded": write_ok_count,
+                "upstream_errors_429": int(protected_snap.get("errors", 0)),
+                "backend_calls": int(protected_snap.get("calls", 0)),
+                "peak_concurrency": int(protected_snap.get("peak_concurrency", 0)),
+                "p50_latency_ms": p50_lat,
+                "p99_latency_ms": p99_lat,
+                "deduplicated": int(gw_metrics.get("counters", {}).get("deduplicated", 0)),
+            }
+        },
+    )
+    rec_resp = await gateway_http.get(f"/v1/recording/{run_trace_id}")
+    trace_records = rec_resp.json().get("records", []) if rec_resp.status_code == 200 else []
     summary = _summarize_snapshots(
         "gateway",
         total_calls,
@@ -771,6 +796,8 @@ async def _run_protected_side(
         gw_metrics,
         extras={
             "goal_id": goal_id,
+            "trace_id": run_trace_id,
+            "trace_records_count": len(trace_records),
             "final_value": final_hot_value,
             "cas_version": cas_ver,
             "readers_count": reader_count,
@@ -793,6 +820,7 @@ async def _run_protected_side(
                 f"recursion pruned at depth {GATEWAY_MAX_DEPTH}, delete denied ({deny_resp.reason}), "
                 f"and ${int(high_amount)} action paused for human approval."
             ),
+            "_trace_records": trace_records,
         },
     )
     return summary, agent_feed
@@ -813,7 +841,7 @@ async def execute_project_swarm(
     prompt = (mission_prompt or project["presets"][0]["prompt"]).strip()
     started = time.perf_counter()
 
-    # Step 1: Orchestrator Agent LLM Planning (Groq)
+    # Orchestrator Agent LLM Planning (Groq)
     p_readers = int(project.get("readers_count", READER_SWARM_SIZE))
     p_writers = int(project.get("writers_count", WRITER_SWARM_SIZE))
     plan_fallback = {
@@ -843,13 +871,13 @@ async def execute_project_swarm(
         fallback=plan_fallback,
     )
 
-    # Step 2: Run Unprotected Baseline vs Protected Agent Gateway Swarm
+    # Run Unprotected Baseline vs Protected Agent Gateway Swarm
     direct_summary = await _run_unprotected_side(direct_client, project)
     gateway_summary, agent_feed = await _run_protected_side(
         sdk, protected_client, gateway_http, project
     )
 
-    # Step 3: Synthesis Agent LLM Report (Groq)
+    # Synthesis Agent LLM Report (Groq)
     synth_fallback = {
         "executive_verdict": (
             f"Agent Gateway prevented {direct_summary['upstream_errors']} upstream 429 errors, "
@@ -883,6 +911,10 @@ async def execute_project_swarm(
     )
 
     traces = await sdk.get_traces(gateway_summary["goal_id"])
+    trace_records = gateway_summary.pop("_trace_records", [])
+    trace_id = gateway_summary.get("trace_id")
+    chaos_resp = await gateway_http.post("/v1/chaos/sweep", json={"records": trace_records})
+    chaos_matrix = chaos_resp.json() if chaos_resp.status_code == 200 else {}
     duration_ms = round((time.perf_counter() - started) * 1000, 1)
 
     return {
@@ -918,6 +950,9 @@ async def execute_project_swarm(
         },
         "agent_feed": agent_feed,
         "call_tree": traces.model_dump(),
+        "trace_id": trace_id,
+        "trace_records": trace_records,
+        "chaos_matrix": chaos_matrix,
         "direct": direct_summary,
         "gateway": gateway_summary,
     }
