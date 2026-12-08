@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import asyncio
 import html
+import json
 import os
 import sys
 import time
@@ -35,6 +36,16 @@ for path_str in (str(REPO_ROOT), str(THIS_DIR)):
 
 from demo.scenes import SCENE_DEFINITIONS, SceneHarness, create_harness, run_scene  # noqa: E402
 from gateway.models import CallRequest, UpstreamTarget  # noqa: E402
+from gateway.policy import DEFAULT_POLICY_PATH  # noqa: E402
+from gateway.recorder import load_jsonl, to_jsonl  # noqa: E402
+from gateway.replay import (  # noqa: E402
+    DEFAULT_REGRESSION_DIR,
+    diff_traces,
+    export_regression_test,
+    replay_trace,
+    run_chaos_matrix,
+    run_regression_test,
+)
 from sdk.client import GatewayClient  # noqa: E402
 
 try:
@@ -67,10 +78,21 @@ DEFAULT_GATEWAY_HOST = os.getenv("AGENT_GATEWAY_HOST", "").rstrip("/")
 
 
 class GroqConfigRequest(BaseModel):
-    """Runtime Groq API configuration payload."""
+    """Backwards-compatible runtime Groq API configuration payload."""
 
     api_key: str = ""
     model: str = "llama-3.3-70b-versatile"
+    provider: str | None = None
+    ollama_host: str | None = None
+
+
+class LLMConfigRequest(BaseModel):
+    """Multi-provider runtime LLM configuration (Gemini -> Groq -> Ollama -> Offline)."""
+
+    provider: str = "auto"
+    api_key: str = ""
+    model: str = ""
+    ollama_host: str = ""
 
 
 class ProjectRunRequest(BaseModel):
@@ -469,6 +491,7 @@ def create_projects_app(gateway_host: str = DEFAULT_GATEWAY_HOST) -> FastAPI:
             "browser": "Zifi Browser",
             "running": state["running"],
             "groq": groq_engine.status(),
+            "llm": groq_engine.status(),
             "gateway_connection": {
                 "target": app.state.gateway_host,
                 "remote_connected": remote_live,
@@ -486,6 +509,7 @@ def create_projects_app(gateway_host: str = DEFAULT_GATEWAY_HOST) -> FastAPI:
             "projects": PROJECT_CATALOG,
             "builtin_targets": list(BUILT_IN_TARGETS.values()),
             "groq": groq_engine.status(),
+            "llm": groq_engine.status(),
             "gateway_connection": {
                 "target": app.state.gateway_host,
                 "remote_connected": remote_live,
@@ -503,6 +527,7 @@ def create_projects_app(gateway_host: str = DEFAULT_GATEWAY_HOST) -> FastAPI:
             "suite_name": "Test Projects",
             "browser_name": "Zifi Browser",
             "groq": groq_engine.status(),
+            "llm": groq_engine.status(),
             "gateway_connection": {
                 "target": app.state.gateway_host,
                 "remote_connected": remote_live,
@@ -519,9 +544,35 @@ def create_projects_app(gateway_host: str = DEFAULT_GATEWAY_HOST) -> FastAPI:
             if auth_header != admin_key:
                 raise HTTPException(status_code=401, detail="Unauthorized: invalid or missing X-Admin-Key")
 
-        groq_engine.configure(api_key=req.api_key, model=req.model)
+        groq_engine.configure(
+            api_key=req.api_key,
+            model=req.model,
+            provider=req.provider or ("groq" if req.api_key.startswith("gsk_") else None),
+            ollama_host=req.ollama_host,
+        )
         return {
             "status": "ok",
+            "groq": groq_engine.status(),
+            "llm": groq_engine.status(),
+        }
+
+    @app.post("/api/config/llm")
+    async def configure_llm(req: LLMConfigRequest, request: Request) -> dict[str, Any]:
+        admin_key = os.getenv("AGENT_GATEWAY_ADMIN_KEY", "").strip()
+        if admin_key:
+            auth_header = request.headers.get("X-Admin-Key") or request.headers.get("Authorization", "").removeprefix("Bearer ").strip()
+            if auth_header != admin_key:
+                raise HTTPException(status_code=401, detail="Unauthorized: invalid or missing X-Admin-Key")
+
+        groq_engine.configure(
+            api_key=req.api_key,
+            model=req.model or None,
+            provider=req.provider or "auto",
+            ollama_host=req.ollama_host or None,
+        )
+        return {
+            "status": "ok",
+            "llm": groq_engine.status(),
             "groq": groq_engine.status(),
         }
 
@@ -928,6 +979,417 @@ def create_projects_app(gateway_host: str = DEFAULT_GATEWAY_HOST) -> FastAPI:
                 ) from exc
             finally:
                 state["running"] = None
+
+    def _bundled_data_file(filename: str) -> Path:
+        return Path(DEFAULT_POLICY_PATH).resolve().parent / filename
+
+    @app.get("/api/audit/baseline")
+    async def get_baseline_audit(project_id: str = "aegis-commerce") -> JSONResponse:
+        """Return pre-recorded real measured audit result or run one immediately."""
+        if project_id in state["last_runs"]:
+            return JSONResponse(state["last_runs"][project_id])
+        baseline_file = REPO_ROOT / "results" / "aegis_commerce_measured_audit.json"
+        if not baseline_file.exists():
+            baseline_file = _bundled_data_file("aegis_commerce_measured_audit.json")
+        if project_id == "aegis-commerce" and baseline_file.exists():
+            try:
+                data = json.loads(baseline_file.read_text(encoding="utf-8"))
+                state["last_runs"][project_id] = data
+                # Also seed the gateway recorder with its trace records so replay/download work out of the box
+                runtime = fallback_harness.gateway.state.runtime
+                t_id = data.get("trace_id")
+                t_recs = data.get("trace_records")
+                if t_id and t_recs:
+                    runtime.recorder._finished[t_id] = t_recs
+                return JSONResponse(data)
+            except Exception:
+                pass
+        result = await _run_swarm_with_bridge(
+            project_id=project_id,
+            prompt="",
+            target_url=BUILT_IN_TARGETS.get(project_id, {}).get("path", "/targets/aegis-store"),
+        )
+        return JSONResponse(result)
+
+    @app.get("/api/policy/default")
+    async def get_default_policy_yaml() -> dict[str, Any]:
+        yaml_text = DEFAULT_POLICY_PATH.read_text(encoding="utf-8") if DEFAULT_POLICY_PATH.exists() else ""
+        return {"status": "ok", "policy_yaml": yaml_text}
+
+    @app.get("/api/traces")
+    async def list_recorded_traces() -> dict[str, Any]:
+        runtime = fallback_harness.gateway.state.runtime
+        return {
+            "status": "ok",
+            "runs": runtime.recorder.list_runs(),
+        }
+
+    @app.get("/api/traces/{trace_id}/download")
+    async def download_trace_jsonl(trace_id: str) -> Response:
+        runtime = fallback_harness.gateway.state.runtime
+        recs = runtime.recorder.records(trace_id)
+        if not recs:
+            # Check last_runs fallback
+            for run_data in state["last_runs"].values():
+                if run_data.get("trace_id") == trace_id and run_data.get("trace_records"):
+                    recs = run_data["trace_records"]
+                    break
+        if not recs:
+            baseline_jsonl = REPO_ROOT / "traces" / "aegis-commerce-latest.jsonl"
+            if not baseline_jsonl.exists():
+                baseline_jsonl = _bundled_data_file("aegis-commerce-latest.jsonl")
+            if baseline_jsonl.exists():
+                recs = load_jsonl(baseline_jsonl)
+        if not recs:
+            return JSONResponse({"status": "not_found", "reason": f"trace '{trace_id}' not found"}, status_code=404)
+        return Response(
+            content=to_jsonl(recs),
+            media_type="application/x-ndjson",
+            headers={"Content-Disposition": f'attachment; filename="{trace_id}.jsonl"'},
+        )
+
+    def _resolve_trace_records(payload: dict[str, Any]) -> list[dict[str, Any]]:
+        runtime = fallback_harness.gateway.state.runtime
+        if payload.get("records"):
+            return list(payload["records"])
+        if payload.get("jsonl"):
+            return load_jsonl(str(payload["jsonl"]))
+        trace_id = payload.get("trace_id")
+        if trace_id:
+            recs = runtime.recorder.records(str(trace_id))
+            if recs:
+                return recs
+            for run_data in state["last_runs"].values():
+                if run_data.get("trace_id") == trace_id and run_data.get("trace_records"):
+                    return list(run_data["trace_records"])
+        # Fallback to latest run or saved baseline trace
+        for run_data in reversed(list(state["last_runs"].values())):
+            if run_data.get("trace_records"):
+                return list(run_data["trace_records"])
+        runs = runtime.recorder.list_runs()
+        if runs:
+            recs = runtime.recorder.records(runs[-1]["trace_id"])
+            if recs:
+                return recs
+        baseline_jsonl = REPO_ROOT / "traces" / "aegis-commerce-latest.jsonl"
+        if not baseline_jsonl.exists():
+            baseline_jsonl = _bundled_data_file("aegis-commerce-latest.jsonl")
+        if baseline_jsonl.exists():
+            return load_jsonl(baseline_jsonl)
+        return []
+
+    @app.post("/api/replay")
+    async def api_replay_and_diff(payload: dict[str, Any]) -> JSONResponse:
+        base_records = _resolve_trace_records(payload)
+        if not base_records:
+            return JSONResponse({"status": "error", "reason": "no_trace_records_found"}, status_code=404)
+        replay_res = await replay_trace(
+            base_records,
+            policy_yaml=payload.get("policy_yaml"),
+            policy_dict=payload.get("policy_dict"),
+            admission_limit=payload.get("admission_limit"),
+            max_calls=payload.get("max_calls"),
+            max_depth=payload.get("max_depth"),
+            max_cost=payload.get("max_cost"),
+            bypass_fencing=bool(payload.get("bypass_fencing", False)),
+            fault_rate=float(payload.get("fault_rate", 0.0)),
+            chaos_seed=int(payload.get("chaos_seed", 42)),
+        )
+        diff = diff_traces(base_records, replay_res)
+        return JSONResponse(diff)
+
+    @app.post("/api/chaos/sweep")
+    async def api_chaos_sweep(payload: dict[str, Any] | None = None) -> JSONResponse:
+        body = payload or {}
+        base_records = _resolve_trace_records(body)
+        if not base_records:
+            return JSONResponse({"status": "error", "reason": "no_trace_records_found"}, status_code=404)
+        rates = tuple(float(r) for r in (body.get("fault_rates") or [0.0, 0.10, 0.30]))
+        matrix = await run_chaos_matrix(base_records, fault_rates=rates, seed=int(body.get("seed", 42)))
+        return JSONResponse(matrix)
+
+    @app.post("/api/regressions/export")
+    async def api_export_regression(payload: dict[str, Any]) -> JSONResponse:
+        base_records = _resolve_trace_records(payload)
+        if not base_records:
+            return JSONResponse({"status": "error", "reason": "no_trace_records_found"}, status_code=404)
+        exported = export_regression_test(
+            base_records,
+            seq=payload.get("seq"),
+            name=payload.get("name"),
+        )
+        return JSONResponse({"status": "ok", "regression_test": exported})
+
+    @app.get("/api/regressions")
+    async def api_list_regressions() -> dict[str, Any]:
+        items: list[dict[str, Any]] = []
+        if DEFAULT_REGRESSION_DIR.exists():
+            for p in sorted(DEFAULT_REGRESSION_DIR.glob("*.json")):
+                try:
+                    d = json.loads(p.read_text(encoding="utf-8"))
+                    items.append(
+                        {
+                            "test_id": d.get("test_id", p.stem),
+                            "name": d.get("name", p.stem),
+                            "guardrail": d.get("guardrail", ""),
+                            "focus_seq": d.get("focus_seq"),
+                            "source_trace_id": d.get("source_trace_id"),
+                            "assertions_count": len(d.get("assertions", {}).get("expected_decisions", [])),
+                            "path": str(p),
+                        }
+                    )
+                except Exception:
+                    continue
+        return {"status": "ok", "regressions": items}
+
+    @app.post("/api/regressions/run")
+    async def api_run_regression(payload: dict[str, Any] | None = None) -> JSONResponse:
+        body = payload or {}
+        spec = body.get("spec")
+        test_id = body.get("test_id")
+        if not spec and test_id and DEFAULT_REGRESSION_DIR.exists():
+            cand = DEFAULT_REGRESSION_DIR / f"{test_id}.json"
+            if cand.exists():
+                spec = json.loads(cand.read_text(encoding="utf-8"))
+        if spec:
+            res = await run_regression_test(spec)
+            return JSONResponse({"status": "ok", **res})
+        # Run all saved regression tests
+        results = []
+        if DEFAULT_REGRESSION_DIR.exists():
+            for p in sorted(DEFAULT_REGRESSION_DIR.glob("*.json")):
+                try:
+                    d = json.loads(p.read_text(encoding="utf-8"))
+                    results.append(await run_regression_test(d))
+                except Exception:
+                    continue
+        return JSONResponse(
+            {
+                "status": "ok",
+                "total": len(results),
+                "passed": sum(1 for r in results if r["passed"]),
+                "results": results,
+            }
+        )
+
+    # Register default LLM provider targets for local hidden-agent discovery proxy mode
+    def _ensure_default_llm_targets() -> None:
+        rt = fallback_harness.gateway.state.runtime
+        defaults = [
+            UpstreamTarget(target_id="openai", base_url="https://api.openai.com/v1", allowed_methods=["GET", "POST"], timeout_seconds=30.0),
+            UpstreamTarget(target_id="gemini", base_url="https://generativelanguage.googleapis.com/v1beta/openai", allowed_methods=["GET", "POST"], timeout_seconds=30.0),
+            UpstreamTarget(target_id="gemini-native", base_url="https://generativelanguage.googleapis.com/v1beta", allowed_methods=["GET", "POST"], timeout_seconds=30.0),
+            UpstreamTarget(target_id="groq", base_url="https://api.groq.com/openai/v1", allowed_methods=["GET", "POST"], timeout_seconds=30.0),
+            UpstreamTarget(target_id="anthropic", base_url="https://api.anthropic.com/v1", allowed_methods=["GET", "POST"], timeout_seconds=30.0),
+            UpstreamTarget(target_id="ollama", base_url=os.getenv("OLLAMA_HOST", "http://127.0.0.1:11434").rstrip("/") + "/v1", allowed_methods=["GET", "POST"], timeout_seconds=30.0),
+        ]
+        for tgt in defaults:
+            if tgt.target_id not in rt.upstreams:
+                rt.register_target(tgt)
+
+    _ensure_default_llm_targets()
+
+    @app.get("/api/discovered")
+    async def api_list_discovered() -> dict[str, Any]:
+        rt = fallback_harness.gateway.state.runtime
+        return rt.discovery.summary()
+
+    @app.post("/api/discovered/reset")
+    async def api_reset_discovered() -> dict[str, Any]:
+        rt = fallback_harness.gateway.state.runtime
+        rt.discovery.reset()
+        return {"status": "ok"}
+
+    @app.post("/api/discovered/simulate")
+    async def api_simulate_hidden_swarm() -> dict[str, Any]:
+        """Simulate an unlabelled 4-role hidden agent swarm hitting the local proxy (zero API keys)."""
+        rt = fallback_harness.gateway.state.runtime
+        samples = [
+            (
+                {"model": "gemini-2.5-flash", "messages": [{"role": "system", "content": "You are a Customer Triage Router for Order #9012. Route requests to specialists."}, {"role": "user", "content": "Customer wants a refund"}], "tools": [{"type": "function", "function": {"name": "dispatch_worker"}}]},
+                {"choices": [{"message": {"tool_calls": [{"function": {"name": "dispatch_worker"}}]}}]},
+            ),
+            (
+                {"model": "gemini-2.5-flash", "messages": [{"role": "system", "content": "You are an Inventory SQL Reader fetching SKU stock for session_441."}, {"role": "user", "content": "Check SKU 77"}], "tools": [{"type": "function", "function": {"name": "read_inventory_sql"}}]},
+                {"choices": [{"message": {"tool_calls": [{"function": {"name": "read_inventory_sql"}}]}}]},
+            ),
+            (
+                {"model": "gemini-2.5-flash", "messages": [{"role": "system", "content": "You are an Inventory SQL Reader fetching SKU stock for session_882."}, {"role": "user", "content": "Check SKU 77"}], "tools": [{"type": "function", "function": {"name": "read_inventory_sql"}}]},
+                {"choices": [{"message": {"tool_calls": [{"function": {"name": "read_inventory_sql"}}]}}]},
+            ),
+            (
+                {"model": "gemini-2.5-flash", "messages": [{"role": "system", "content": "You are a Ledger State Writer updating stock count for order_77."}, {"role": "user", "content": "Decrement by 1"}], "tools": [{"type": "function", "function": {"name": "write_inventory_ledger"}}]},
+                {"choices": [{"message": {"tool_calls": [{"function": {"name": "write_inventory_ledger"}}]}}]},
+            ),
+            (
+                {"model": "gemini-2.5-flash", "messages": [{"role": "system", "content": "You are a Billing & Refund Executor with Stripe payout privileges."}, {"role": "user", "content": "Refund $280"}], "tools": [{"type": "function", "function": {"name": "stripe_refund"}}, {"type": "function", "function": {"name": "delete_audit_log"}}]},
+                {"choices": [{"message": {"tool_calls": [{"function": {"name": "stripe_refund"}}]}}]},
+            ),
+        ]
+        for req_obj, resp_obj in samples:
+            agent = rt.discovery.inspect_request(json.dumps(req_obj).encode("utf-8"), path="/chat/completions", explicit_agent_id=None)
+            rt.discovery.finish_request(agent, json.dumps(resp_obj).encode("utf-8"))
+        return rt.discovery.summary()
+
+    @app.api_route(
+        "/v1/proxy/{target_id}/{path:path}",
+        methods=["GET", "POST", "PUT", "DELETE", "PATCH", "HEAD"],
+    )
+    async def api_proxy_to_llm(target_id: str, path: str, request: Request) -> Response:
+        _ensure_default_llm_targets()
+        rt = fallback_harness.gateway.state.runtime
+        try:
+            body = await request.body()
+            req_headers = dict(request.headers)
+            status_code, headers, content, _ = await rt.proxy_call(
+                target_id=target_id,
+                method=request.method,
+                path=path,
+                content=body if body else None,
+                headers=req_headers,
+                params=dict(request.query_params),
+                goal_id=req_headers.get("x-goal-id") or "local-inspect",
+                agent_id=req_headers.get("x-agent-id") or "proxy-agent",
+                trace_id=req_headers.get("x-trace-id"),
+                span_id=req_headers.get("x-span-id"),
+                parent_span_id=req_headers.get("x-parent-span-id"),
+                agent_role=req_headers.get("x-agent-role"),
+            )
+            return Response(content=content, status_code=status_code, headers=headers)
+        except KeyError:
+            return JSONResponse({"status": "not_found", "reason": f"target '{target_id}' not found"}, status_code=404)
+        except Exception as exc:
+            return JSONResponse({"status": "error", "reason": str(exc)}, status_code=502)
+
+    # ---- Section 11: HiveBots Autonomous Fix Swarm, HiveClaw Chat & YC ROI Ledger ----
+    def _hb_store(project_path: str | None = None) -> Any:
+        from hivebots.proposals import ProposalStore, find_root
+
+        base = Path(project_path or str(REPO_ROOT / "examples" / "broken_backend")).resolve()
+        try:
+            root = find_root(base)
+        except Exception:
+            root = base
+        return ProposalStore(root)
+
+    @app.get("/api/delivery/status")
+    async def api_delivery_status() -> JSONResponse:
+        rt = fallback_harness.gateway.state.runtime
+        return JSONResponse(
+            {
+                "status": "ok",
+                "shields": rt.hot_reload.list_shields(),
+                "canary": rt.canary.status(),
+                "watchdog": rt.watchdog.list_deployments(),
+                "incidents": rt.incidents.list_live(),
+            }
+        )
+
+    @app.get("/api/roi")
+    async def api_roi_ledger(path: str | None = None) -> JSONResponse:
+        from gateway.roi import compute_roi_ledger
+
+        rt = fallback_harness.gateway.state.runtime
+        try:
+            props = _hb_store(path).list()
+        except Exception:
+            props = []
+        return JSONResponse(compute_roi_ledger(rt, proposals=props))
+
+    @app.get("/api/hivebots/proposals")
+    async def api_hb_list_proposals(path: str | None = None) -> JSONResponse:
+        st = _hb_store(path)
+        return JSONResponse({"status": "ok", "target": str(st.target), "proposals": st.list()})
+
+    @app.post("/api/hivebots/fix")
+    async def api_hb_run_fix(payload: dict[str, Any] | None = None) -> JSONResponse:
+        from hivebots.gateway_bridge import HiveBotsGatewaySession
+        from hivebots.models import SwarmBudget
+        from hivebots.orchestrator import run_swarm
+
+        body = payload or {}
+        target = Path(body.get("path") or str(REPO_ROOT / "examples" / "broken_backend")).resolve()
+        if not target.is_dir():
+            return JSONResponse({"status": "error", "reason": f"not_a_directory:{target}"}, status_code=400)
+        use_llm = bool(body.get("llm", False))
+        gw_sess = HiveBotsGatewaySession() if use_llm else None
+        res = await run_swarm(
+            target,
+            budget=SwarmBudget(),
+            llm=gw_sess.complete_prompt if gw_sess is not None else None,
+            model_detect=bool(body.get("deep", False)),
+            run_tests=bool(body.get("run_tests", False)),
+        )
+        pid = res.get("proposal_id")
+        diff_txt = _hb_store(str(target)).diff(pid) if pid else ""
+        return JSONResponse({"status": "ok", "proposal_id": pid, "manifest": res["manifest"], "diff": diff_txt})
+
+    @app.get("/api/hivebots/proposals/{pid}")
+    async def api_hb_get_proposal(pid: str, path: str | None = None) -> JSONResponse:
+        from hivebots.proposals import ProposalError
+
+        st = _hb_store(path)
+        try:
+            return JSONResponse({"status": "ok", "proposal": st.load(pid), "diff": st.diff(pid)})
+        except ProposalError as exc:
+            return JSONResponse({"status": "not_found", "reason": str(exc)}, status_code=404)
+
+    @app.post("/api/hivebots/proposals/{pid}/chat")
+    async def api_hb_chat(pid: str, payload: dict[str, Any]) -> JSONResponse:
+        from hivebots.chat_agent import CodingAgentBot
+        from hivebots.proposals import ProposalError
+
+        st = _hb_store(payload.get("path"))
+        msg = str(payload.get("message") or "").strip()
+        if not msg:
+            return JSONResponse({"status": "error", "reason": "empty_message"}, status_code=400)
+        try:
+            bot = CodingAgentBot(st, pid)
+            reply = await bot.handle_instruction(msg)
+            return JSONResponse({"status": "ok", "reply": reply, "proposal": st.load(pid), "diff": st.diff(pid)})
+        except ProposalError as exc:
+            return JSONResponse({"status": "error", "reason": str(exc)}, status_code=409)
+
+    @app.post("/api/hivebots/proposals/{pid}/approve")
+    async def api_hb_approve(pid: str, payload: dict[str, Any] | None = None) -> JSONResponse:
+        from hivebots.proposals import ProposalError
+
+        body = payload or {}
+        st = _hb_store(body.get("path"))
+        try:
+            m = st.approve(
+                pid,
+                only=body.get("only"),
+                only_findings=body.get("only_findings"),
+                by=str(body.get("by") or "web-approver"),
+            )
+            return JSONResponse({"status": "ok", "proposal": m})
+        except ProposalError as exc:
+            return JSONResponse({"status": "denied", "reason": str(exc)}, status_code=409)
+
+    @app.post("/api/hivebots/proposals/{pid}/apply")
+    async def api_hb_apply(pid: str, payload: dict[str, Any] | None = None) -> JSONResponse:
+        from hivebots.proposals import ProposalError
+
+        body = payload or {}
+        st = _hb_store(body.get("path"))
+        try:
+            m = st.apply(pid, purge_secrets=bool(body.get("purge_secrets", False)))
+            return JSONResponse({"status": "ok", "proposal": m})
+        except ProposalError as exc:
+            return JSONResponse({"status": "denied", "reason": str(exc)}, status_code=409)
+
+    @app.post("/api/hivebots/proposals/{pid}/rollback")
+    async def api_hb_rollback(pid: str, payload: dict[str, Any] | None = None) -> JSONResponse:
+        from hivebots.proposals import ProposalError
+
+        body = payload or {}
+        st = _hb_store(body.get("path"))
+        try:
+            m = st.rollback(pid)
+            return JSONResponse({"status": "ok", "proposal": m})
+        except ProposalError as exc:
+            return JSONResponse({"status": "denied", "reason": str(exc)}, status_code=409)
 
     ui_dir = THIS_DIR / "ui"
     if ui_dir.exists():
