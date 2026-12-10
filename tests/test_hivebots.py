@@ -641,14 +641,14 @@ class TestHiveBotsDogfoodingAndProposals:
     async def test_testgate_regression_delta_on_baseline_red(self, tmp_path: Path) -> None:
         proj = tmp_path / "legacy_repo"
         (proj / "tests").mkdir(parents=True)
-        (proj / "app.py").write_text("import requests\ndef fetch():\n    return requests.get('https://example.com')\n", encoding="utf-8")
+        (proj / "app.py").write_text("import urllib.request\ndef fetch():\n    return urllib.request.urlopen('https://example.com')\n", encoding="utf-8")
         (proj / "tests" / "test_app.py").write_text(
             "import app\n"
             "def test_preexisting_broken():\n    assert 1 == 2\n"
             "def test_healthy():\n    assert callable(app.fetch)\n",
             encoding="utf-8",
         )
-        good_patch = {"app.py": b"import requests\ndef fetch():\n    return requests.get('https://example.com', timeout=10)\n"}
+        good_patch = {"app.py": b"import urllib.request\ndef fetch():\n    return urllib.request.urlopen('https://example.com', timeout=10)\n"}
         statuses, summary = await run_test_gate(proj, good_patch, timeout=30.0)
         assert statuses["app.py"] == "passed"
         assert "regression-delta green" in summary
