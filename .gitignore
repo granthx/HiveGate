@@ -3,6 +3,9 @@ __pycache__/
 *.py[cod]
 .venv/
 venv/
+dist/
+build/
+*.egg-info/
 .pytest_cache/
 .mypy_cache/
 .ruff_cache/
@@ -21,3 +24,15 @@ demo/dashboard/_check.js
 *.log
 .DS_Store
 Thumbs.db
+
+# HiveBots proposal workspace (shadow copies, backups)
+.hivegate/
+
+# Generated scratch traces from local runs and tests (curated baselines kept)
+traces/replay-*.jsonl
+traces/run-*.jsonl
+traces/live-proxy-*.jsonl
+traces/inspect-*.jsonl
+traces/backend-verify-[0-9a-f]*.jsonl
+policies/shields/
+

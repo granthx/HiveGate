@@ -25,3 +25,6 @@ bench:
 
 test:
 	$(PYTHON) -m pytest -q
+
+regressions:
+	$(PYTHON) -m gateway.cli test traces/
