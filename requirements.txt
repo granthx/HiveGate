@@ -4,5 +4,6 @@ numpy==2.2.5
 pytest==8.3.4
 pytest-asyncio==0.25.0
 PyYAML==6.0.2
+rich>=13.0.0
 uvicorn==0.34.0
 redis>=5.0.0
