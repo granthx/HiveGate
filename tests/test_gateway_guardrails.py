@@ -27,20 +27,9 @@ from gateway.context_slicer import ContextSlicer
 from gateway.grounding import GroundingVerifier
 from gateway.hedging import SpeculativeHedger
 from gateway.latency_budget import DEFAULT_FAST_MODEL, TraceBudgetTracker
-import json
-from io import StringIO
-from pathlib import Path
-from rich.console import Console
-from cli.console import CONSOLE_VERSION, HiveGateConsole
-from gateway.cli import main as gateway_cli_main
-from gateway.doctor import run_doctor
 from gateway.main import create_app as create_gateway_app
 from gateway.policy import PolicyEngine
 from gateway.replay import replay_trace
-from hivebots.gateway_bridge import HiveBotsGatewaySession
-from hivebots.orchestrator import run_swarm
-from hivebots.proposals import ProposalError, ProposalStore
-from hivebots.testgate import run_test_gate
 
 
 class TestDecoupledHotPath:
